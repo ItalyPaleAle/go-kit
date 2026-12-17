@@ -26,7 +26,7 @@ require (
 	golang.org/x/sync v0.25.0
 	k8s.io/utils v0.0.0-20261203222508-229abab9d2c4
 	sigs.k8s.io/yaml v1.6.0
-	tailscale.com v1.106.6
+	tailscale.com v1.106.7
 )
 
 require (
