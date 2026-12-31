@@ -52,7 +52,7 @@ func newS3BackendFromDSN(dsn string) (*S3Backend, error) {
 
 	return &S3Backend{
 		cfg:        cfg,
-		httpClient: http.DefaultClient,
+		httpClient: newHTTPClient(),
 	}, nil
 }
 

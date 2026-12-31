@@ -16,7 +16,6 @@ import (
 
 	"github.com/italypaleale/go-kit/internal/webhooktransport"
 
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	kclock "k8s.io/utils/clock"
 )
 
@@ -182,11 +181,11 @@ func newWebhookInternal(opts NewWebhookOpts) (Webhook, error) {
 			// Do not follow redirects, to prevent SSRF via redirects to internal hosts
 			return http.ErrUseLastResponse
 		},
-		Transport: otelhttp.NewTransport(webhooktransport.New(webhooktransport.Options{
+		Transport: webhooktransport.NewInstrumented(webhooktransport.Options{
 			AllowPrivateIPs:   opts.AllowPrivateIPs,
 			AllowTailscaleIPs: opts.AllowTailscaleIPs,
 			Logger:            opts.Logger,
-		})),
+		}),
 	}
 
 	// Create the webhook client object

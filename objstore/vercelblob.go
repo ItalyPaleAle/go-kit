@@ -160,7 +160,7 @@ func newVercelBlobBackend(cfg vercelBlobConfig) (*VercelBlobBackend, error) {
 		access:      cfg.Access,
 		prefix:      cfg.KeyPrefix,
 		apiEndpoint: vercelBlobAPIEndpoint,
-		httpClient:  http.DefaultClient,
+		httpClient:  newHTTPClient(),
 	}
 
 	// OIDC tokens expire, so the token is looked up on every operation rather than captured here

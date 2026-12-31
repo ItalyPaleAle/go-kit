@@ -217,3 +217,55 @@ func TestEncodeBatchAttributes(t *testing.T) {
 		assert.Contains(t, string(body), `"attributes":{"alpha":"1","mid":"2","zeta":"3"}`)
 	})
 }
+
+func TestWithoutFreeFormFields(t *testing.T) {
+	t.Run("keeps only what identifies the event", func(t *testing.T) {
+		e := testEvent()
+		e.ActorUserID = "user-1"
+		e.TargetUserID = "user-2"
+		e.ClientIP = "203.0.113.7"
+		e.UserAgent = "agent"
+		e.HTTPRequestID = "request"
+		e.Attributes = map[string]string{"key": "value"}
+		e.Metadata = json.RawMessage(`{"key":"value"}`)
+
+		assert.Equal(t, Event{
+			ID:           e.ID,
+			Time:         e.Time,
+			EventType:    e.EventType,
+			Outcome:      e.Outcome,
+			AuthMethod:   e.AuthMethod,
+			ActorUserID:  "user-1",
+			TargetUserID: "user-2",
+			ClientIP:     "203.0.113.7",
+			Reduced:      true,
+			Position:     e.Position,
+		}, e.withoutFreeFormFields())
+	})
+
+	t.Run("limits identifiers", func(t *testing.T) {
+		e := testEvent()
+		e.ActorUserID = strings.Repeat("a", maxReducedFieldLength-1) + "é" + strings.Repeat("b", 1<<20)
+		e.TargetUserID = "bad\x00\r\n\xffname\u2028 ok"
+
+		reduced := e.withoutFreeFormFields()
+
+		// The limit falls in the middle of the last character, which is dropped rather than cut
+		assert.Equal(t, strings.Repeat("a", maxReducedFieldLength-1), reduced.ActorUserID)
+		assert.Equal(t, "badname ok", reduced.TargetUserID)
+	})
+
+	t.Run("keeps only valid addresses", func(t *testing.T) {
+		for in, want := range map[string]string{
+			"2001:4860::1":                         "2001:4860::1",
+			"fe80::1%" + strings.Repeat("z", 1000): "fe80::1",
+			"203.0.113.7, 10.0.0.1":                "",
+			"<script>":                             "",
+			"":                                     "",
+		} {
+			e := testEvent()
+			e.ClientIP = in
+			assert.Equal(t, want, e.withoutFreeFormFields().ClientIP)
+		}
+	})
+}

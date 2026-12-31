@@ -4,7 +4,8 @@ package siem
 // Implementations must be safe for concurrent use
 // A nil Metrics is valid and disables reporting
 type Metrics interface {
-	// RecordEvents records that count events reached the given outcome, one of OutcomeSent or OutcomeFiltered
+	// RecordEvents records that count events reached the given outcome, one of OutcomeSent, OutcomeFiltered, or OutcomeReduced
+	// An event that was sent without its free-form fields, because the collector rejected the complete one, is counted as both OutcomeSent and OutcomeReduced
 	RecordEvents(outcome string, count int64)
 
 	// RecordBatch records the outcome of a batch delivery, one of OutcomeSent, OutcomeRetried or OutcomeFailed

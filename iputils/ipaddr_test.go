@@ -47,6 +47,16 @@ func TestIsPrivateIP(t *testing.T) {
 		{"AWS/GCP/Azure metadata 169.254.169.254", "169.254.169.254", true},
 		{"link-local high", "169.254.255.255", true},
 
+		// --- Azure platform endpoint: a public address, but only reachable from inside Azure VMs ---
+		{"Azure WireServer", "168.63.129.16", true},
+		{"public just below Azure WireServer", "168.63.129.15", false},
+		{"public just above Azure WireServer", "168.63.129.17", false},
+
+		// --- Deprecated 6to4 relay anycast ---
+		{"6to4 relay anycast", "192.88.99.1", true},
+		{"public just below 6to4 relay anycast", "192.88.98.255", false},
+		{"public just above 6to4 relay anycast", "192.88.100.0", false},
+
 		// --- This-network / unspecified IPv4 ---
 		{"this-network 0.0.0.0", "0.0.0.0", true},
 		{"this-network 0.1.2.3", "0.1.2.3", true},
@@ -127,9 +137,17 @@ func TestIsPrivateIP(t *testing.T) {
 		{"public IPv6 Google", "2001:4860:4860::8888", false},
 		{"public IPv6 just above 2001::/23", "2001:200::1", false},
 		{"public IPv6 just above documentation", "2001:db9::1", false},
-		{"public IPv6 just above 3fff::/20", "4000::1", false},
-		{"public IPv6 just below fc00", "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false},
-		{"public IPv6 just above fe80 range", "fec0::1", false},
+		{"public IPv6 just above 6to4", "2003::1", false},
+		{"public IPv6 just below 3fff::/20", "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"public IPv6 low end of global unicast", "2000::", false},
+
+		// --- IPv6 outside of 2000::/3, the only range global unicast addresses are allocated from ---
+		{"IPv6 just below global unicast", "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true},
+		{"IPv6 just above global unicast", "4000::1", true},
+		{"IPv6 Yggdrasil overlay 200::/7", "200:1234::1", true},
+		{"IPv6 unallocated just below fc00", "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true},
+		{"IPv6 deprecated site-local fec0::/10", "fec0::1", true},
+		{"IPv6 outside the NAT64 well-known /96", "64:ff9b:0:1::808:808", true},
 
 		// --- IPv4-embedding IPv6 forms must follow the embedded v4 classification (SSRF hardening) ---
 		// SIIT IPv4-translated ::ffff:0:0/96

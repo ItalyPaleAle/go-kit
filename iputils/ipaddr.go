@@ -9,6 +9,9 @@ import (
 var (
 	ipTailscaleRanges []*net.IPNet
 	ipPrivateRanges   []*net.IPNet
+
+	// The only range IANA allocates global unicast IPv6 addresses from (RFC 4291)
+	ipv6GlobalUnicast *net.IPNet
 )
 
 func init() {
@@ -18,16 +21,20 @@ func init() {
 		"fd7a:115c:a1e0::/48",
 	})
 
+	ipv6GlobalUnicast = mustParseCIDRs([]string{"2000::/3"})[0]
+
 	ipPrivateRanges = mustParseCIDRs([]string{
 		// IPv4 non-routable and private ranges
 		"0.0.0.0/8",          // this host / current network (RFC 1122)
 		"10.0.0.0/8",         // private-use (RFC 1918)
 		"100.64.0.0/10",      // shared address space / CGNAT (RFC 6598), covers Alibaba Cloud IMDS 100.100.100.200 and overlay networks
 		"127.0.0.0/8",        // loopback (RFC 1122)
+		"168.63.129.16/32",   // Azure platform endpoint (WireServer), a public address that is only reachable from inside Azure VMs
 		"169.254.0.0/16",     // link-local (RFC 3927), covers AWS/GCP/Azure metadata 169.254.169.254
 		"172.16.0.0/12",      // private-use (RFC 1918)
 		"192.0.0.0/24",       // IETF protocol assignments (RFC 6890)
 		"192.0.2.0/24",       // documentation TEST-NET-1 (RFC 5737)
+		"192.88.99.0/24",     // (deprecated) 6to4 relay anycast (RFC 7526)
 		"192.168.0.0/16",     // private-use (RFC 1918)
 		"198.18.0.0/15",      // benchmarking (RFC 2544)
 		"198.51.100.0/24",    // documentation TEST-NET-2 (RFC 5737)
@@ -36,19 +43,12 @@ func init() {
 		"240.0.0.0/4",        // reserved, class E (RFC 1112)
 		"255.255.255.255/32", // limited broadcast (RFC 919)
 
-		// IPv6 non-routable and private ranges
-		"::/128",         // unspecified address
-		"::1/128",        // loopback
-		"64:ff9b:1::/48", // local-use IPv4/IPv6 translation (RFC 8215)
-		"100::/64",       // discard-only prefix (RFC 6666)
-		"2001::/23",      // IETF protocol assignments (RFC 2928 / RFC 6890), covers Teredo 2001::/32 and benchmarking 2001:2::/48
-		"2001:10::/28",   // ORCHID (RFC 4843)
-		"2001:db8::/32",  // documentation (RFC 3849)
-		"3fff::/20",      // documentation (RFC 9637)
-		"5f00::/16",      // SRv6 SIDs (RFC 9602)
-		"fc00::/7",       // unique local address (RFC 4193)
-		"fe80::/10",      // link-local (RFC 4291)
-		"ff00::/8",       // multicast (RFC 4291)
+		// IPv6 non-routable ranges inside 2000::/3
+		// Everything outside of it is refused by IsPrivateIP without being listed here
+		"2001::/23",     // IETF protocol assignments (RFC 2928 / RFC 6890), covers Teredo 2001::/32 and benchmarking 2001:2::/48
+		"2001:10::/28",  // ORCHID (RFC 4843)
+		"2001:db8::/32", // documentation (RFC 3849)
+		"3fff::/20",     // documentation (RFC 9637)
 	})
 }
 
@@ -75,6 +75,9 @@ func IsPrivateIP(ip net.IP) bool {
 	v4 := to4(ip)
 	if v4 != nil {
 		ip = v4
+	} else if len(ip) == net.IPv6len && !ipv6GlobalUnicast.Contains(ip) {
+		// Covers loopback, link-local, site-local, unique local, and multicast addresses, along with the space that is reserved or not allocated, which overlay networks sometimes use
+		return true
 	}
 
 	for _, network := range ipPrivateRanges {

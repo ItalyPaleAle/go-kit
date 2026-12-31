@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   ci:
     name: Continuous Integration
@@ -16,6 +19,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          # Later steps run third-party code and none of them needs the token
+          persist-credentials: false
 
       - uses: actions/setup-go@v7.1.0
         with:

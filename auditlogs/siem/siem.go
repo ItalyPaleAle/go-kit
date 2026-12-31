@@ -3,6 +3,10 @@
 // The package does not own the audit events: it reads them from a Store that the application implements on top of its own audit table, and it persists its cursor through the same interface
 // Delivery is at-least-once: the cursor advances only after the collector returns a 2xx, so a batch that is delivered but whose response is lost is sent again
 // Collectors are expected to deduplicate on Event.ID
+//
+// The feed stalls rather than dropping events when the collector refuses them because of a configuration problem, such as an invalid credential
+// When the collector refuses the content of a specific event instead (with a 400, 413, or 422 status), that event is sent again without its free-form fields and with Event.Reduced set, so it can't hold back the ones that follow
+// The complete event remains only in the application's own audit table, and its ID is logged at the error level
 package siem
 
 import (
@@ -57,6 +61,7 @@ const (
 	OutcomeFiltered = "filtered"
 	OutcomeRetried  = "retried"
 	OutcomeFailed   = "failed"
+	OutcomeReduced  = "reduced"
 )
 
 // IsValid returns true if the format is valid

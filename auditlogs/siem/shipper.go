@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/italypaleale/go-kit/internal/webhooktransport"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	kclock "k8s.io/utils/clock"
 )
 
@@ -35,10 +34,6 @@ const (
 	// maxSameCursorCASLosses caps consecutive SetPosition compare-and-swap misses on an unchanged cursor within one flush
 	maxSameCursorCASLosses = 3
 )
-
-// errBatchTooLarge signals that the collector rejected the body as too large
-// The batch size has already been reduced when this is returned, so the caller re-reads a smaller batch
-var errBatchTooLarge = errors.New("collector rejected the batch as too large")
 
 // ShipperOptions contains the options for NewShipper
 type ShipperOptions struct {
@@ -124,7 +119,7 @@ type Shipper struct {
 	instanceID string
 	filter     filter
 
-	// batchSize shrinks (and never grows back) when the collector rejects a body as too large
+	// batchSize shrinks (and never grows back) when the collector rejects a body as too large, unless a single event is to blame
 	batchSize     int
 	flushInterval time.Duration
 
@@ -222,11 +217,11 @@ func NewShipper(opts ShipperOptions) (*Shipper, error) {
 			// Redirects are never followed, regardless of AllowPrivateIPs
 			return http.ErrUseLastResponse
 		},
-		Transport: otelhttp.NewTransport(webhooktransport.New(webhooktransport.Options{
+		Transport: webhooktransport.NewInstrumented(webhooktransport.Options{
 			AllowPrivateIPs:   opts.AllowPrivateIPs,
 			AllowTailscaleIPs: opts.AllowTailscaleIPs,
 			Logger:            opts.Logger,
-		})),
+		}),
 	}
 
 	return &Shipper{
@@ -424,11 +419,7 @@ func (s *Shipper) drain(ctx context.Context) error {
 
 		if len(kept) > 0 {
 			err = s.deliver(ctx, pos, kept)
-			switch {
-			case errors.Is(err, errBatchTooLarge):
-				// The batch size has been reduced: re-read a smaller batch from the same cursor
-				continue
-			case err != nil:
+			if err != nil {
 				return err
 			}
 		}
@@ -492,11 +483,105 @@ func (s *Shipper) applyFilter(events []Event) []Event {
 	return kept
 }
 
-// deliver POSTs a batch, retrying the same batch until it is accepted or ctx is canceled
-// It returns errBatchTooLarge when the batch size has been reduced and the caller should re-read, and a context error when the shipper is shutting down
-// It never returns after giving up on a batch: the cursor must not advance past an event the collector has not accepted
+// deliver ships a batch, and returns once the collector has accepted every event in it, or ctx is canceled
+// The only error it returns is a context error, because it never gives up on a batch: the cursor must not advance past an event the collector has not accepted
 // pos is the cursor the batch was read from, which is used to keep the lag and backlog gauges up to date while the batch is retried
-func (s *Shipper) deliver(ctx context.Context, pos Position, events []Event) (err error) {
+func (s *Shipper) deliver(ctx context.Context, pos Position, events []Event) error {
+	batchSize := s.batchSize
+
+	rejectedAlone, err := s.deliverSplitting(ctx, pos, events)
+	if err != nil {
+		return err
+	}
+
+	if rejectedAlone {
+		// An event that is rejected on its own says nothing about how many events fit in a request, so it must not slow down the rest of the feed
+		s.batchSize = batchSize
+	}
+
+	return nil
+}
+
+// deliverSplitting sends a batch, splitting it in halves for as long as the collector rejects its content
+// This isolates an event that the collector doesn't accept, so it can't hold back the ones around it
+// It reports whether an event was rejected on its own
+func (s *Shipper) deliverSplitting(ctx context.Context, pos Position, events []Event) (rejectedAlone bool, err error) {
+	status, err := s.send(ctx, pos, events)
+	if err != nil {
+		return false, err
+	}
+	if status == 0 {
+		return false, nil
+	}
+
+	count := len(events)
+	if count == 1 {
+		return true, s.deliverRejected(ctx, pos, events[0], status)
+	}
+
+	if status == http.StatusRequestEntityTooLarge {
+		s.shrinkBatch(ctx, count)
+	} else {
+		s.log.WarnContext(ctx, "The collector rejected the content of an audit event batch, splitting it",
+			slog.Int("status", status),
+			slog.Int("events", count),
+		)
+	}
+
+	for _, half := range [][]Event{events[:count/2], events[count/2:]} {
+		halfRejectedAlone, err := s.deliverSplitting(ctx, pos, half)
+		if err != nil {
+			return false, err
+		}
+		rejectedAlone = rejectedAlone || halfRejectedAlone
+	}
+
+	return rejectedAlone, nil
+}
+
+// deliverRejected ships an event whose complete form the collector rejected with the given status
+// It sends the event without its free-form fields, so whoever controls their content can't stop the feed, and the collector still learns that the event exists
+func (s *Shipper) deliverRejected(ctx context.Context, pos Position, event Event, status int) error {
+	for attempt := 1; ; attempt++ {
+		reducedStatus, err := s.send(ctx, pos, []Event{event.withoutFreeFormFields()})
+		if err != nil {
+			return err
+		}
+
+		if reducedStatus == 0 {
+			s.recordEvents(OutcomeReduced, 1)
+			s.log.ErrorContext(ctx, "The collector rejected an audit event, which was shipped without its free-form fields",
+				slog.String("eventId", event.ID),
+				slog.String("eventType", event.EventType),
+				slog.Int("status", status),
+			)
+			return nil
+		}
+
+		// With no free-form fields left to blame, this is an operator error, such as the wrong format for the endpoint
+		// Stall like for any other one, with a pause at the ceiling so a collector that refuses every event cannot turn into a hot loop
+		s.failureStreak++
+		s.logStall(ctx, reducedStatus, attempt, 1)
+		err = s.waitAfterFailure(ctx, pos, event.Position, jitter(backoffCap))
+		if err != nil {
+			return err
+		}
+
+		// Go back to the complete event, so nothing is lost if the operator fixed the problem
+		status, err = s.send(ctx, pos, []Event{event})
+		if err != nil {
+			return err
+		}
+
+		if status == 0 {
+			return nil
+		}
+	}
+}
+
+// send POSTs events in a single request, retrying until the collector accepts them, rejects their content, or ctx is canceled
+// It returns 0 if the events were accepted, or the status of the response if their content was rejected
+func (s *Shipper) send(ctx context.Context, pos Position, events []Event) (rejectedStatus int, err error) {
 	var (
 		body        []byte
 		contentType string
@@ -512,7 +597,7 @@ func (s *Shipper) deliver(ctx context.Context, pos Position, events []Event) (er
 		s.log.ErrorContext(ctx, "Failed to encode an audit event batch", slog.Any("error", err))
 		err = s.waitAfterFailure(ctx, pos, events[0].Position, jitter(backoffCap))
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 
@@ -525,22 +610,12 @@ func (s *Shipper) deliver(ctx context.Context, pos Position, events []Event) (er
 		switch {
 		case err == nil && status >= 200 && status <= 299:
 			s.onSuccess(ctx, count, attempt)
-			return nil
+			return 0, nil
 
-		case status == http.StatusRequestEntityTooLarge:
+		case isContentRejection(status):
+			// Sending the same events again would only get the same response
 			s.recordBatch(OutcomeFailed)
-			shrunk := s.shrinkBatch(ctx, count)
-			if !shrunk {
-				// The batch is already a single event, so re-reading would produce the same body
-				// Pause at the ceiling so a collector that refuses every event cannot turn into a hot loop
-				s.failureStreak++
-				err = s.waitAfterFailure(ctx, pos, events[0].Position, jitter(backoffCap))
-				if err != nil {
-					return err
-				}
-			}
-
-			return errBatchTooLarge
+			return status, nil
 
 		case err != nil || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || (status >= 500 && status <= 599):
 			s.failureStreak++
@@ -557,11 +632,11 @@ func (s *Shipper) deliver(ctx context.Context, pos Position, events []Event) (er
 
 			err = s.waitAfterFailure(ctx, pos, events[0].Position, delay)
 			if err != nil {
-				return err
+				return 0, err
 			}
 
 		default:
-			// A persistent 4xx is an operator error: a bad token, the wrong path, an unsupported content type
+			// Any other persistent 4xx is an operator error: a bad token, the wrong path, an unsupported content type
 			// The right behaviour is to stall loudly rather than to skip events, but the retry rate is pinned at the ceiling so a misconfigured endpoint cannot hot-loop
 			s.failureStreak++
 			s.recordBatch(OutcomeFailed)
@@ -569,9 +644,21 @@ func (s *Shipper) deliver(ctx context.Context, pos Position, events []Event) (er
 
 			err = s.waitAfterFailure(ctx, pos, events[0].Position, jitter(backoffCap))
 			if err != nil {
-				return err
+				return 0, err
 			}
 		}
+	}
+}
+
+// isContentRejection reports whether a status means that the collector refused the events themselves, rather than the credentials, the path, or the content type of the request
+func isContentRejection(status int) bool {
+	switch status {
+	case http.StatusBadRequest,
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -630,23 +717,14 @@ func (s *Shipper) onSuccess(ctx context.Context, count int, attempt int) {
 	s.stalledSince = time.Time{}
 }
 
-// shrinkBatch halves the batch size based on how many events were sent, down to a floor of 1, and reports whether it could
+// shrinkBatch halves the batch size based on how many events were sent, down to a floor of 1
 // The size only ever shrinks: growing it back would rediscover the cap on every batch
-func (s *Shipper) shrinkBatch(ctx context.Context, count int) bool {
-	if count <= MinBatchSize || s.batchSize <= MinBatchSize {
-		s.log.ErrorContext(ctx, "The collector rejected a single audit event as too large, the feed is stalled",
-			slog.Int("events", count),
-		)
-		return false
-	}
-
+func (s *Shipper) shrinkBatch(ctx context.Context, count int) {
 	s.batchSize = max(min(s.batchSize, count)/2, MinBatchSize)
 	s.log.WarnContext(ctx, "The collector rejected an audit event batch as too large, reducing the batch size",
 		slog.Int("events", count),
 		slog.Int("batchSize", s.batchSize),
 	)
-
-	return true
 }
 
 // logStall logs a non-retryable response, escalating to error level once it has persisted for a while

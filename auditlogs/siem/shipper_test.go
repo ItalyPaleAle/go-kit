@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -735,8 +736,8 @@ func (m *recordingMetrics) snapshot() recordingMetrics {
 	defer m.mu.Unlock()
 
 	return recordingMetrics{
-		events:  map[string]int64{OutcomeSent: m.events[OutcomeSent], OutcomeFiltered: m.events[OutcomeFiltered]},
-		batches: map[string]int{OutcomeSent: m.batches[OutcomeSent], OutcomeRetried: m.batches[OutcomeRetried], OutcomeFailed: m.batches[OutcomeFailed]},
+		events:  maps.Clone(m.events),
+		batches: maps.Clone(m.batches),
 		lag:     m.lag,
 		backlog: m.backlog,
 	}
@@ -979,7 +980,7 @@ func TestShipperDoesNotShrinkBatchSizeForSingleOversizedEvent(t *testing.T) {
 	err := s.drain(t.Context())
 	require.NoError(t, err)
 
-	// A single oversized event cannot be split further, so batchSize stays at 100 and only one retry occurs after backoff
+	// A single oversized event cannot be split further, so batchSize stays at 100 and the event is sent again without its free-form fields
 	assert.Equal(t, 100, s.batchSize)
 	assert.Equal(t, 2, collector.count())
 	assert.Equal(t, int64(1), store.position().Seq)
@@ -997,4 +998,188 @@ func TestShipperAbortsFlushOnPersistentCASLosses(t *testing.T) {
 
 	assert.Equal(t, maxSameCursorCASLosses, collector.count())
 	assert.Equal(t, maxSameCursorCASLosses, store.setCalls)
+}
+
+// pickyCollector accepts or rejects each delivery based on its content, and records the events it accepted
+type pickyCollector struct {
+	*httptest.Server
+
+	mu       sync.Mutex
+	reject   func(body string) int
+	accepted []Event
+	counts   []int
+}
+
+// newPickyCollector returns a collector that responds with the status returned by reject, or accepts the delivery if that's 0
+func newPickyCollector(t *testing.T, reject func(body string) int) *pickyCollector {
+	t.Helper()
+
+	c := &pickyCollector{reject: reject}
+	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		c.counts = append(c.counts, strings.Count(string(body), "\n"))
+		status := c.reject(string(body))
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+
+		for line := range strings.Lines(string(body)) {
+			var e Event
+			err := json.Unmarshal([]byte(line), &e)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			c.accepted = append(c.accepted, e)
+		}
+	}))
+	t.Cleanup(c.Close)
+
+	return c
+}
+
+func (c *pickyCollector) setReject(reject func(body string) int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.reject = reject
+}
+
+func (c *pickyCollector) snapshot() (accepted []Event, counts []int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return slices.Clone(c.accepted), slices.Clone(c.counts)
+}
+
+// An event the collector never accepts must not hide the ones that follow it
+func TestShipperIsolatesARejectedEvent(t *testing.T) {
+	// The poison is in fields that a client controls
+	const poison = "poison"
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			collector := newPickyCollector(t, func(body string) int {
+				if strings.Contains(body, poison) {
+					return status
+				}
+				return 0
+			})
+
+			events := make([]Event, 0, 25)
+			for i := range int64(25) {
+				events = append(events, seqEvent(i+1, "account.login"))
+			}
+			for _, i := range []int{2, 17} {
+				events[i].UserAgent = poison
+				events[i].HTTPRequestID = poison
+				events[i].Attributes = map[string]string{"path": poison}
+				events[i].Metadata = json.RawMessage(`{"note":"` + poison + `"}`)
+			}
+			store := newFakeStore(events...)
+			recorder := newRecordingMetrics()
+
+			// The clock never advances, so this also proves that the events around the rejected ones are not delayed
+			s, _ := newTestShipper(t, store, collector.URL, func(o *ShipperOptions) {
+				o.Metrics = recorder
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			err := s.drain(ctx)
+			require.NoError(t, err)
+
+			// Every event arrives exactly once, and in order
+			accepted, _ := collector.snapshot()
+			require.Len(t, accepted, len(events))
+			for i, e := range accepted {
+				assert.Equal(t, events[i].ID, e.ID)
+				assert.Equal(t, i == 2 || i == 17, e.Reduced, "event at index %d", i)
+			}
+			assert.Equal(t, int64(25), store.position().Seq)
+
+			// The rejections were caused by single events, so later batches are as large as before
+			assert.Equal(t, 10, s.batchSize)
+
+			got := recorder.snapshot()
+			assert.Equal(t, int64(25), got.events[OutcomeSent])
+			assert.Equal(t, int64(2), got.events[OutcomeReduced])
+		})
+	}
+}
+
+// A collector that refuses even an event with no free-form fields is misconfigured, so the feed must stall and lose nothing
+func TestShipperStallsWhenEveryEventIsRejected(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			collector := newPickyCollector(t, func(string) int { return status })
+
+			events := []Event{seqEvent(1, "account.login"), seqEvent(2, "account.login"), seqEvent(3, "account.login"), seqEvent(4, "account.login")}
+			for i := range events {
+				events[i].UserAgent = "browser"
+			}
+			store := newFakeStore(events...)
+			recorder := newRecordingMetrics()
+			s, clock := newTestShipper(t, store, collector.URL, func(o *ShipperOptions) {
+				o.Metrics = recorder
+			})
+
+			done := make(chan error, 1)
+			go func() {
+				done <- s.drain(t.Context())
+			}()
+
+			// It stops at the first event, and waits before it tries again
+			require.Eventually(t, clock.HasWaiters, 10*time.Second, time.Millisecond)
+			accepted, counts := collector.snapshot()
+			assert.Empty(t, accepted)
+			assert.Equal(t, []int{4, 2, 1, 1}, counts)
+			assert.Equal(t, int64(0), store.position().Seq)
+
+			// Once the operator fixes the collector, the complete events are delivered
+			collector.setReject(func(string) int { return 0 })
+			clock.Step(backoffCap)
+
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for the feed to recover")
+			}
+
+			accepted, _ = collector.snapshot()
+			require.Len(t, accepted, len(events))
+			for i, e := range accepted {
+				assert.Equal(t, events[i].ID, e.ID)
+				assert.Equal(t, "browser", e.UserAgent)
+				assert.False(t, e.Reduced)
+			}
+			assert.Equal(t, int64(4), store.position().Seq)
+			assert.Equal(t, 10, s.batchSize)
+			assert.Zero(t, recorder.snapshot().events[OutcomeReduced])
+		})
+	}
+}
+
+// A problem with the request rather than with the events must not cause the batch to be split or its events to be reduced
+func TestShipperDoesNotSplitTheBatchOnAnOperatorError(t *testing.T) {
+	collector := newTestCollector(t, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnsupportedMediaType, http.StatusOK)
+	store := newFakeStore(seqEvent(1, "order.create"), seqEvent(2, "order.confirm"))
+	s, clock := newTestShipper(t, store, collector.URL, nil)
+	autoAdvance(t, clock)
+
+	err := s.drain(t.Context())
+	require.NoError(t, err)
+
+	requests := collector.all()
+	require.Len(t, requests, 5)
+	for _, r := range requests {
+		assert.Equal(t, requests[0].body, r.body)
+	}
+	assert.Equal(t, int64(2), store.position().Seq)
 }

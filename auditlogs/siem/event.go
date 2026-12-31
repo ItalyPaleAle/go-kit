@@ -5,8 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/netip"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
+
+// maxReducedFieldLength is the maximum length, in bytes, of the identifiers kept in an event that is shipped without its free-form fields
+const maxReducedFieldLength = 256
 
 // emptyMetadata is the value used when an event carries no metadata
 var emptyMetadata = json.RawMessage(`{}`)
@@ -34,6 +41,10 @@ type Event struct {
 	// Metadata is the event's own free-form payload, passed through verbatim as a JSON object
 	// This is always present, and "{}" when the event carries none
 	Metadata json.RawMessage `json:"metadata"`
+
+	// Reduced is true when the collector rejected the complete event, so this one was sent in its place without the free-form fields
+	// This is set by the shipper, and a Store must leave it unset
+	Reduced bool `json:"reduced,omitempty"`
 
 	// Position is where this event sits in the shipping order
 	// This is internal and not part of the encoded data
@@ -84,6 +95,52 @@ func (e *Event) stamp(source string, instanceID string) {
 	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
 		e.Metadata = emptyMetadata
 	}
+}
+
+// withoutFreeFormFields returns a copy of the event that a collector can be expected to accept whatever the original contained
+// It drops the fields a client can fill with content of its choice, and keeps what identifies the event and the parties involved
+func (e *Event) withoutFreeFormFields() Event {
+	reduced := Event{
+		ID:           e.ID,
+		Time:         e.Time,
+		EventType:    e.EventType,
+		Outcome:      e.Outcome,
+		AuthMethod:   e.AuthMethod,
+		ActorUserID:  sanitizeIdentifier(e.ActorUserID),
+		TargetUserID: sanitizeIdentifier(e.TargetUserID),
+		Reduced:      true,
+		Position:     e.Position,
+	}
+
+	// The address can come from a header, so keep it only if it's valid, and without the zone, which can be any string
+	addr, err := netip.ParseAddr(e.ClientIP)
+	if err == nil {
+		reduced.ClientIP = addr.WithZone("").String()
+	}
+
+	return reduced
+}
+
+// sanitizeIdentifier removes the characters that are not printable from an identifier and limits its length
+// Identifiers normally come from the application, but they can also be what a client typed in, such as the user name in a failed login
+func sanitizeIdentifier(val string) string {
+	val = strings.Map(func(r rune) rune {
+		if r == utf8.RuneError || !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, val)
+
+	if len(val) <= maxReducedFieldLength {
+		return val
+	}
+
+	// Do not cut a character in half
+	end := maxReducedFieldLength
+	for !utf8.RuneStart(val[end]) {
+		end--
+	}
+	return val[:end]
 }
 
 // encodeBatch renders the events in the given format and returns the body along with its content type

@@ -6,10 +6,17 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/propagation"
+	sdkTrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 var internalAddresses = []struct {
@@ -147,4 +154,49 @@ func TestAllowTailscaleIPs(t *testing.T) {
 	err = hook("tcp", "169.254.169.254:80", nil)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "refusing to dial private/internal IP")
+}
+
+func TestInstrumentedTransportDoesNotPropagateTheContext(t *testing.T) {
+	// Applications that call observability.InitTraces have a global propagator that includes baggage
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdkTrace.NewTracerProvider(sdkTrace.WithSpanProcessor(recorder))
+	prevProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevProvider)
+		otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator())
+	})
+
+	headers := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers <- r.Header.Clone()
+	}))
+	defer srv.Close()
+
+	member, err := baggage.NewMember("user.id", "internal-42")
+	require.NoError(t, err)
+	bag, err := baggage.New(member)
+	require.NoError(t, err)
+	ctx, span := provider.Tracer("test").Start(baggage.ContextWithBaggage(t.Context(), bag), "parent")
+	defer span.End()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
+	require.NoError(t, err)
+	client := &http.Client{
+		Transport: NewInstrumented(Options{AllowPrivateIPs: true}),
+	}
+	res, err := client.Do(req)
+	require.NoError(t, err)
+	err = res.Body.Close()
+	require.NoError(t, err)
+
+	got := <-headers
+	assert.Empty(t, got.Get("Traceparent"))
+	assert.Empty(t, got.Get("Baggage"))
+
+	// The request is still traced on this side, as a child of the caller's span
+	ended := recorder.Ended()
+	require.Len(t, ended, 1)
+	assert.Equal(t, span.SpanContext().SpanID(), ended[0].Parent().SpanID())
 }

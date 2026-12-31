@@ -10,6 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/propagation"
+
 	"github.com/italypaleale/go-kit/iputils"
 )
 
@@ -65,6 +68,18 @@ func New(opts Options) *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+}
+
+// NewInstrumented returns the transport created by New with OpenTelemetry instrumentation, which records the requests without telling the endpoint about them
+//
+// The trace context and the baggage are not sent, whatever the global propagator is
+// The endpoint is often a third party, and baggage can carry internal identifiers, including ones that came with an incoming request
+func NewInstrumented(opts Options) http.RoundTripper {
+	ctmp := propagation.NewCompositeTextMapPropagator()
+	return otelhttp.NewTransport(
+		New(opts),
+		otelhttp.WithPropagators(ctmp),
+	)
 }
 
 // proxyEnvVar returns the name of the first environment variable that configures a proxy, or an empty string if there's none
