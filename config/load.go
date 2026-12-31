@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"github.com/mitchellh/go-homedir"
 	yaml "sigs.k8s.io/yaml/goyaml.v3"
@@ -63,19 +64,27 @@ func loadConfigFile(dst any, filePath string) error {
 	}
 
 	// Replace values tagged with !file or !envfile with the contents of the files they reference
-	data, err = resolveFileRefs(data, filepath.Dir(filePath))
+	doc, err := resolveFileRefs(data, filepath.Dir(filePath))
 	if err != nil {
 		return fmt.Errorf("failed to resolve file references in config file '%s': %w", filePath, err)
 	}
 
-	yamlDec := yaml.NewDecoder(bytes.NewReader(data))
-	yamlDec.KnownFields(true)
-	err = yamlDec.Decode(dst)
+	err = decodeYAML(doc.data, dst)
 	if err != nil {
+		if len(doc.refLines) > 0 {
+			err = doc.redactDecodeError(err, reflect.TypeOf(dst))
+		}
+
 		return fmt.Errorf("failed to decode config file '%s': %w", filePath, err)
 	}
 
 	return nil
+}
+
+func decodeYAML(data []byte, dst any) error {
+	yamlDec := yaml.NewDecoder(bytes.NewReader(data))
+	yamlDec.KnownFields(true)
+	return yamlDec.Decode(dst)
 }
 
 func findConfigFile(fileName string, searchPaths ...string) string {

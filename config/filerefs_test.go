@@ -297,7 +297,8 @@ func TestResolveFileRefs_NoTags(t *testing.T) {
 	data := []byte("foo: bar\nbaz: [\n")
 	got, err := resolveFileRefs(data, t.TempDir())
 	require.NoError(t, err)
-	assert.Equal(t, data, got)
+	assert.Equal(t, data, got.data)
+	assert.Nil(t, got.placeholder)
 }
 
 func TestResolveFileRefs_PreservesLines(t *testing.T) {
@@ -308,7 +309,7 @@ func TestResolveFileRefs_PreservesLines(t *testing.T) {
 	data := []byte("a: 1\n\nb: !file secret.txt # comment\nc: [x, !file 'secret.txt']\n")
 	got, err := resolveFileRefs(data, dir)
 	require.NoError(t, err)
-	assert.Equal(t, "a: 1\n\nb: \"multi\\nline\\nsecret\" # comment\nc: [x, \"multi\\nline\\nsecret\"]\n", string(got))
+	assert.Equal(t, "a: 1\n\nb: \"multi\\nline\\nsecret\" # comment\nc: [x, \"multi\\nline\\nsecret\"]\n", string(got.data))
 
 	err = os.WriteFile(filepath.Join(dir, "binary.bin"), []byte{0xff, 0xfe, 0x00}, 0o600)
 	require.NoError(t, err)

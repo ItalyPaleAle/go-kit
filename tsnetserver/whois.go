@@ -34,13 +34,20 @@ type TailscaleWhoIs struct {
 // For Funnel connections the remote address is the relay, not the real client (use FunnelClientIP instead)
 // When ListenFunnel is used, http.Server.ConnContext must be set to ConnContextFn
 func (t *TSNetServer) WhoIs(r *http.Request) (res TailscaleWhoIs, err error) {
+	origin, hasOrigin := requestOrigin(r)
+
 	// Reject Funnel requests: r.RemoteAddr is the relay address, not the real client
-	if IsFunneledRequest(r) {
+	if origin.funnelConn != nil {
 		return res, errors.New("WhoIs is not valid for Funnel connections; use FunnelClientIP to get the real client address")
 	}
 
+	// Fail closed when the request could be coming over Funnel
+	if origin.unknown {
+		return res, errors.New("WhoIs cannot determine if the request is coming over Funnel, because the listener is wrapped in a type that hides the connection")
+	}
+
 	// Fail closed when Funnel is active on this server and ConnContextFn was not wired onto http.Server
-	if t.funnelEnabled.Load() && !hasConnContext(r) {
+	if t.funnelEnabled.Load() && !hasOrigin {
 		return res, errors.New("WhoIs requires http.Server.ConnContext to be set to ConnContextFn when ListenFunnel is enabled")
 	}
 

@@ -259,7 +259,11 @@ func (p *process) runOnce(ctx context.Context, pump *stdinPump) (runResult, erro
 		cmd.Stdin = p.stdin
 	}
 
-	err = cmd.Start()
+	if p.cred != nil {
+		err = startWithoutAmbientCaps(cmd.Start)
+	} else {
+		err = cmd.Start()
+	}
 	if err != nil {
 		return runResult{}, fmt.Errorf("failed to start process '%s': %w", p.command, err)
 	}

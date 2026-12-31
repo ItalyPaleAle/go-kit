@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,11 +21,12 @@ import (
 
 // TSNetServer wraps a tsnet.Server for use in the application
 type TSNetServer struct {
-	server        *tsnet.Server
-	hostname      string
-	ip4           string
-	ip6           string
-	funnelEnabled atomic.Bool
+	server             *tsnet.Server
+	hostname           string
+	ip4                string
+	ip6                string
+	funnelEnabled      atomic.Bool
+	unknownConnWarning sync.Once
 }
 
 // NewTSNetServerOpts contains options for NewTSNetServer

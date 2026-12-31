@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -35,13 +36,26 @@ type fileRefResolver struct {
 	baseDir string
 	// Parsed dotenv files, keyed by path, so each file is read once
 	envFiles map[string]map[string]string
+	// Lines where a referenced value is used, including through aliases
+	lines []int
 }
 
 // fileRefReplacement is a span of the source document that is replaced with a resolved value
 type fileRefReplacement struct {
-	start int
-	end   int
-	text  string
+	start  int
+	end    int
+	anchor string
+	value  string
+}
+
+// resolvedDocument is a YAML document where file references have been replaced with the contents they reference
+type resolvedDocument struct {
+	data []byte
+	// Same document as data, but with a random string in place of the contents of the files
+	// It's nil if the document has no file references
+	placeholder []byte
+	// Lines where a referenced value is used
+	refLines []int
 }
 
 // resolveFileRefs replaces values tagged with !file or !envfile in a YAML document with the contents they reference
@@ -49,7 +63,7 @@ type fileRefReplacement struct {
 //
 // The replacement happens on the source bytes rather than on a decoded yaml.Node tree, because decoding a yaml.Node ignores the decoder's KnownFields option, and re-encoding the tree changes the line numbers reported in decoding errors
 // Each reference is replaced with a double-quoted string on the same line, so the line numbers of the document do not change
-func resolveFileRefs(data []byte, baseDir string) ([]byte, error) {
+func resolveFileRefs(data []byte, baseDir string) (*resolvedDocument, error) {
 	// Check the UTF-16 BOM
 	if bytes.HasPrefix(data, []byte{0xfe, 0xff}) || bytes.HasPrefix(data, []byte{0xff, 0xfe}) {
 		return nil, errors.New("UTF-16 encoded configuration files are not supported")
@@ -57,14 +71,14 @@ func resolveFileRefs(data []byte, baseDir string) ([]byte, error) {
 
 	// Most config files do not use these tags, so avoid parsing the document twice
 	if !bytes.Contains(data, []byte(tagFile)) && !bytes.Contains(data, []byte(tagEnvFile)) {
-		return data, nil
+		return &resolvedDocument{data: data}, nil
 	}
 
 	// If the document can't be parsed, leave it unchanged so the decoder reports the syntax error as it does for any other config file
 	var doc yaml.Node
 	err := yaml.Unmarshal(data, &doc)
 	if err != nil {
-		return data, nil //nolint:nilerr
+		return &resolvedDocument{data: data}, nil //nolint:nilerr
 	}
 
 	r := &fileRefResolver{
@@ -78,39 +92,74 @@ func resolveFileRefs(data []byte, baseDir string) ([]byte, error) {
 		return nil, err
 	}
 	if len(replacements) == 0 {
-		return data, nil
+		return &resolvedDocument{data: data}, nil
 	}
 
 	slices.SortFunc(replacements, func(a, b fileRefReplacement) int {
 		return cmp.Compare(a.start, b.start)
 	})
 
-	var out bytes.Buffer
-	out.Grow(len(data))
 	prev := 0
 	for _, repl := range replacements {
 		if repl.start < prev || repl.end < repl.start || repl.end > len(data) {
 			return nil, errors.New("could not resolve overlapping or out-of-bounds file references")
 		}
+		prev = repl.end
+	}
 
+	placeholder := rand.Text()
+	return &resolvedDocument{
+		data: applyReplacements(data, replacements, func(repl fileRefReplacement) string {
+			return repl.value
+		}),
+		placeholder: applyReplacements(data, replacements, func(fileRefReplacement) string {
+			return placeholder
+		}),
+		refLines: r.lines,
+	}, nil
+}
+
+// applyReplacements returns a copy of data where each span is replaced with a quoted string containing the result of valueFn
+// The replacements must be sorted and not overlap
+func applyReplacements(data []byte, replacements []fileRefReplacement, valueFn func(repl fileRefReplacement) string) []byte {
+	var out bytes.Buffer
+	out.Grow(len(data))
+	prev := 0
+	for _, repl := range replacements {
 		out.Write(data[prev:repl.start])
-		out.WriteString(repl.text)
+
+		// Keep the anchor so aliases to this node resolve to the same value
+		if repl.anchor != "" {
+			out.WriteRune('&')
+			out.WriteString(repl.anchor)
+			out.WriteRune(' ')
+		}
+
+		// Go's escape sequences in quoted strings are a subset of the ones YAML supports in double-quoted scalars
+		// Quoting also escapes newlines, so the replacement doesn't add lines to the document
+		out.WriteString(strconv.Quote(valueFn(repl)))
 		prev = repl.end
 	}
 	out.Write(data[prev:])
 
-	return out.Bytes(), nil
+	return out.Bytes()
 }
 
 // collect walks the document tree and appends a replacement for every tagged node to dst
 // Alias nodes are not followed: the anchored node is replaced where it's defined, and aliases then refer to the resolved value
 func (r *fileRefResolver) collect(node *yaml.Node, dst []fileRefReplacement) ([]fileRefReplacement, error) {
-	if node.Tag == tagFile || node.Tag == tagEnvFile {
+	if isFileRef(node) {
 		repl, err := r.replacement(node)
 		if err != nil {
 			return nil, err
 		}
+
+		r.lines = append(r.lines, node.Line)
 		return append(dst, repl), nil
+	}
+
+	if node.Kind == yaml.AliasNode && isFileRef(node.Alias) {
+		r.lines = append(r.lines, node.Line)
 	}
 
 	var err error
@@ -122,6 +171,10 @@ func (r *fileRefResolver) collect(node *yaml.Node, dst []fileRefReplacement) ([]
 	}
 
 	return dst, nil
+}
+
+func isFileRef(node *yaml.Node) bool {
+	return node.Tag == tagFile || node.Tag == tagEnvFile
 }
 
 // replacement returns the replacement for a tagged node
@@ -140,19 +193,11 @@ func (r *fileRefResolver) replacement(node *yaml.Node) (fileRefReplacement, erro
 		return fileRefReplacement{}, err
 	}
 
-	// Go's escape sequences in quoted strings are a subset of the ones YAML supports in double-quoted scalars
-	// Quoting also escapes newlines, so the replacement doesn't add lines to the document
-	text := strconv.Quote(value)
-
-	// Keep the anchor so aliases to this node resolve to the same value
-	if node.Anchor != "" {
-		text = "&" + node.Anchor + " " + text
-	}
-
 	return fileRefReplacement{
-		start: start,
-		end:   end,
-		text:  text,
+		start:  start,
+		end:    end,
+		anchor: node.Anchor,
+		value:  value,
 	}, nil
 }
 
