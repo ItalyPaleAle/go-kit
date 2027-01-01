@@ -89,3 +89,9 @@ func hasLiveGroupMembers(pid int) bool {
 
 	return false
 }
+
+// isZombieGroupErr reports whether signaling a process group failed because it contains only an unreaped zombie leader
+// Linux allows signaling zombies, so EPERM always means that the current process doesn't have the permission to signal the group
+func isZombieGroupErr(_ error) bool {
+	return false
+}

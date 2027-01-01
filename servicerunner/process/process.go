@@ -33,6 +33,7 @@ import (
 //   - The process exits on its own and the restart policy doesn't restart it: the service returns nil if the process exited successfully, or an error wrapping *exec.ExitError otherwise
 //   - The process exits again after reaching the restart limit: the service returns an error wrapping ErrRestartLimitReached, and the *exec.ExitError if the process failed
 //   - The process can't be started (for example, because the command doesn't exist): the service returns the error right away, without restarting the process
+//   - The process can't be killed because the application isn't allowed to signal it (see WithUser): the service returns an error after the grace timeout, and the process may still be running
 //   - The start hook panics: the process is stopped, and the service returns an error
 func NewService(opts ...Option) (servicerunner.Service, error) {
 	p, err := newProcess(opts...)
@@ -219,8 +220,8 @@ func (p *process) shouldRestart(exitErr error) bool {
 }
 
 // runOnce starts the process and waits for it to exit, stopping it if the context is canceled
-// It returns an error only when the service must return right away: if the process couldn't be started, or if the start hook panicked
-// Once the process is started, it returns only after the process has exited
+// It returns an error only when the service must return right away: if the process couldn't be started or killed, or if the start hook panicked
+// Once the process is started, it returns only after the process has exited, unless it couldn't be killed
 func (p *process) runOnce(ctx context.Context, pump *stdinPump) (runResult, error) {
 	// Linux sends the parent death signal when the thread that started the process exits, which can happen while the application is still running, for example when a goroutine locked to that thread returns without unlocking it
 	// Keeping this goroutine on its thread until the process exits stops any other goroutine from running there and ending the thread
@@ -301,11 +302,14 @@ func (p *process) runOnce(ctx context.Context, pump *stdinPump) (runResult, erro
 	defer cancelRun()
 	hookErr := p.notifyStart(runCtx, cmd.Process.Pid)
 
-	var res runResult
+	var (
+		res     runResult
+		stopErr error
+	)
 	if hookErr != nil {
 		// The service is about to return, so the process must not outlive it
 		res.stopped = true
-		res.killed = p.stop(ctx, cmd.Process, &leaderReaped, exited, log)
+		res.killed, stopErr = p.stop(ctx, cmd.Process, &leaderReaped, exited, log)
 	} else {
 		select {
 		case <-exited:
@@ -315,8 +319,20 @@ func (p *process) runOnce(ctx context.Context, pump *stdinPump) (runResult, erro
 			}
 		case <-ctx.Done():
 			res.stopped = true
-			res.killed = p.stop(ctx, cmd.Process, &leaderReaped, exited, log)
+			res.killed, stopErr = p.stop(ctx, cmd.Process, &leaderReaped, exited, log)
 		}
+	}
+
+	if stopErr != nil {
+		// The process may never exit, so don't wait for it here
+		// If it does exit while the application is still running, it needs to be reaped
+		go func() {
+			<-exited
+			if !leaderReaped.Load() {
+				_ = cmd.Wait()
+			}
+		}()
+		return runResult{}, errors.Join(hookErr, stopErr)
 	}
 
 	<-feedDone
@@ -348,12 +364,13 @@ func (p *process) notifyStart(ctx context.Context, pid int) (err error) {
 }
 
 // stop sends the shutdown signal to the process and waits for it to exit, killing it if it's still running after the grace timeout
-// It returns true if the process didn't stop gracefully and was killed
-func (p *process) stop(ctx context.Context, proc *os.Process, leaderReaped *atomic.Bool, exited <-chan struct{}, log *slog.Logger) bool {
+// The first value is true if the process didn't stop gracefully and was killed
+// It returns an error if the process couldn't be killed and may still be running
+func (p *process) stop(ctx context.Context, proc *os.Process, leaderReaped *atomic.Bool, exited <-chan struct{}, log *slog.Logger) (bool, error) {
 	// Never signal the process group if a fallback wait path already reaped the leader PID
 	if leaderReaped.Load() {
 		<-exited
-		return false
+		return false, nil
 	}
 
 	// The context is already canceled, but it still carries values the logger may use
@@ -372,7 +389,7 @@ func (p *process) stop(ctx context.Context, proc *os.Process, leaderReaped *atom
 				if err == nil {
 					log.InfoContext(ctx, "Process stopped")
 				}
-				return false
+				return false, nil
 			}
 			log.WarnContext(ctx, "Process group did not exit within the shutdown grace timeout, killing it", slog.Duration("timeout", p.shutdownGraceTimeout))
 		case <-timer.C:
@@ -381,18 +398,17 @@ func (p *process) stop(ctx context.Context, proc *os.Process, leaderReaped *atom
 	case errors.Is(err, os.ErrProcessDone):
 		// The process exited at the same time as the context was canceled
 		<-exited
-		return false
+		return false, nil
 	case errors.Is(err, errors.ErrUnsupported):
 		// The platform can't deliver the shutdown signal, so killing the process is the only way to stop it
 		log.DebugContext(ctx, "Shutdown signal not supported on this platform, killing the process")
-		killAndWait(ctx, proc, exited, log)
-		return false
+		_, err = p.killAndWait(ctx, proc, exited, log)
+		return false, err
 	default:
 		log.WarnContext(ctx, "Failed to send the shutdown signal to the process, killing it", slog.Any("error", err))
 	}
 
-	killAndWait(ctx, proc, exited, log)
-	return true
+	return p.killAndWait(ctx, proc, exited, log)
 }
 
 // waitForGroupDrain waits until no live members remain in pid's process group or timer expires
@@ -416,11 +432,30 @@ func waitForGroupDrain(pid int, timer *time.Timer) bool {
 	}
 }
 
-func killAndWait(ctx context.Context, proc *os.Process, exited <-chan struct{}, log *slog.Logger) {
+// killAndWait kills the process and waits for it to exit
+// The first value is true if the process was killed, and false if it exited on its own
+// It returns an error if the process couldn't be killed and may still be running
+func (p *process) killAndWait(ctx context.Context, proc *os.Process, exited <-chan struct{}, log *slog.Logger) (bool, error) {
 	err := killProcess(proc)
-	if err != nil {
-		log.ErrorContext(ctx, "Failed to kill the process", slog.Any("error", err))
+	if err == nil {
+		<-exited
+		return true, nil
 	}
 
-	<-exited
+	log.ErrorContext(ctx, "Failed to kill the process", slog.Any("error", err))
+
+	// Without the signal, the process may never exit, so there must be a limit on how long to wait
+	// It's still worth waiting because the process could be exiting already: on Linux, signaling a process of a different user fails even after it has exited, until it's reaped
+	timer := time.NewTimer(p.shutdownGraceTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-exited:
+		if waitForGroupDrain(proc.Pid, timer) {
+			return false, nil
+		}
+	case <-timer.C:
+	}
+
+	return false, fmt.Errorf("process '%s' could not be killed and may still be running: %w", p.command, err)
 }

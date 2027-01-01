@@ -13,3 +13,7 @@ func waitLeaderExit(cmd *exec.Cmd) (reaped bool, waitErr error) {
 func hasLiveGroupMembers(_ int) bool {
 	return false
 }
+
+func isZombieGroupErr(_ error) bool {
+	return false
+}

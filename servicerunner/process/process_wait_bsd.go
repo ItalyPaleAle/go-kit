@@ -69,3 +69,9 @@ func hasLiveGroupMembers(pid int) bool {
 	err := syscall.Kill(-pid, 0)
 	return err == nil
 }
+
+// isZombieGroupErr reports whether signaling a process group failed because it contains only an unreaped zombie leader
+// In that case the error is EPERM, the same as when the current process doesn't have the permission to signal the group
+func isZombieGroupErr(err error) bool {
+	return errors.Is(err, syscall.EPERM)
+}

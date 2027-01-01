@@ -1,8 +1,11 @@
 package openapidoc
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"testing/fstest"
 
@@ -42,6 +45,47 @@ func TestServeYAMLRendersFromJSONSource(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "application/yaml", rec.Header().Get("Content-Type"))
 	assert.Equal(t, "info:\n  title: Example\n  version: \"1.0\"\nopenapi: 3.0.3\n", rec.Body.String())
+}
+
+func TestServeYAMLConvertsOnce(t *testing.T) {
+	source := []byte(`{"title":"TestServeYAMLConvertsOnce"}`)
+
+	// Results of the same conversion share the same memory
+	results := make([][]byte, 20)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Go(func() {
+			res, err := jsonToYAML(bytes.Clone(source))
+			assert.NoError(t, err)
+			results[i] = res
+		})
+	}
+	wg.Wait()
+
+	for _, res := range results {
+		require.Equal(t, "title: TestServeYAMLConvertsOnce\n", string(res))
+		assert.Same(t, &results[0][0], &res[0])
+	}
+}
+
+// Documents with the same name can come from different services in the same binary, or change during development
+func TestServeYAMLWithSameName(t *testing.T) {
+	for _, title := range []string{"First", "Second", "First"} {
+		source := []byte(`{"title":"` + title + `"}`)
+		specs := fstest.MapFS{
+			"example.json": &fstest.MapFile{Data: source},
+		}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/.openapi/example.yaml", nil)
+		req.SetPathValue("document", "example.yaml")
+		rec := httptest.NewRecorder()
+		Serve(rec, req, specs, "")
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "title: "+title+"\n", rec.Body.String())
+
+		_, cached := yamlDocuments.Load(sha256.Sum256(source))
+		assert.True(t, cached)
+	}
 }
 
 func TestServeDefaultDocument(t *testing.T) {

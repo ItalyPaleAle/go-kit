@@ -57,15 +57,19 @@ func TestAmbientCapsHelper(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestAmbientCaps(t *testing.T) {
+// runHelperWithSetIDCaps runs a test in a separate process that isn't root, but can switch user because it has CAP_SETUID and CAP_SETGID as ambient capabilities
+// This is what a systemd unit with User= and AmbientCapabilities=CAP_SETUID CAP_SETGID does
+// It returns the output of the process, and skips the current test if it's not running as root
+func runHelperWithSetIDCaps(t *testing.T, name string, env string) string {
+	t.Helper()
+
 	if os.Geteuid() != 0 {
 		t.Skip("Setting ambient capabilities requires running the tests as root")
 	}
 
-	// This is what a systemd unit with User= and AmbientCapabilities=CAP_SETUID CAP_SETGID does
 	// The path in os.Args is in a folder that only root can access
-	cmd := exec.Command("/proc/self/exe", "-test.run=^TestAmbientCapsHelper$")
-	cmd.Env = append(os.Environ(), ambientCapsHelperEnv+"=1")
+	cmd := exec.Command("/proc/self/exe", "-test.run=^"+name+"$") //nolint:gosec // Runs the test binary itself
+	cmd.Env = append(os.Environ(), env+"=1")
 	cmd.Dir = "/"
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential:  &syscall.Credential{Uid: 65534, Gid: 65534},
@@ -74,11 +78,17 @@ func TestAmbientCaps(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "output: %s", out)
 
+	return string(out)
+}
+
+func TestAmbientCaps(t *testing.T) {
+	out := runHelperWithSetIDCaps(t, "TestAmbientCapsHelper", ambientCapsHelperEnv)
+
 	const (
 		setIDCaps = "00000000000000c0 00000000000000c0 00000000000000c0"
 		noCaps    = "0000000000000000 0000000000000000 0000000000000000"
 	)
-	lines := strings.Split(string(out), "\n")
+	lines := strings.Split(out, "\n")
 	require.GreaterOrEqual(t, len(lines), 5, "output: %s", out)
 	assert.Equal(t, []string{
 		"same user: " + setIDCaps,

@@ -35,10 +35,6 @@ func signalProcess(proc *os.Process, sig os.Signal) error {
 	return proc.Signal(sig)
 }
 
-func isZombieGroupErr(_ error) bool {
-	return false
-}
-
 func killProcess(proc *os.Process) error {
 	err := proc.Kill()
 	if errors.Is(err, os.ErrProcessDone) {

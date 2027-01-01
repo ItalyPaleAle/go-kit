@@ -58,26 +58,24 @@ func signalProcess(proc *os.Process, sig os.Signal) error {
 	return nil
 }
 
-// isZombieGroupErr reports whether signalProcess returned EPERM because the group contains only an unreaped zombie leader on BSD/Darwin
-func isZombieGroupErr(err error) bool {
-	return errors.Is(err, syscall.EPERM)
-}
-
 // killProcess kills every process in the process group of proc
 func killProcess(proc *os.Process) error {
-	errs := make([]error, 0, 2)
 	groupErr := syscall.Kill(-proc.Pid, syscall.SIGKILL)
-	if groupErr != nil && !errors.Is(groupErr, syscall.ESRCH) && !errors.Is(groupErr, syscall.EPERM) {
-		errs = append(errs, groupErr)
+	if errors.Is(groupErr, syscall.ESRCH) || isZombieGroupErr(groupErr) {
+		groupErr = nil
 	}
 
 	// Kill proc directly too, in case it moved itself to a different process group
 	err := proc.Kill()
-	if err != nil && !errors.Is(err, os.ErrProcessDone) {
-		errs = append(errs, err)
+	if errors.Is(err, os.ErrProcessDone) {
+		err = nil
 	}
 
-	return errors.Join(errs...)
+	// Both usually fail for the same reason, which doesn't need to be reported twice
+	if errors.Is(err, groupErr) {
+		return err
+	}
+	return errors.Join(groupErr, err)
 }
 
 // cleanupProcessGroup terminates any surviving child processes in proc's process group before proc is reaped

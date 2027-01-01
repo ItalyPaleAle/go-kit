@@ -196,6 +196,7 @@ func WithRestartLimit(limit int) Option {
 // If the user is in the user database, the process also gets the user's primary group (unless set with WithGroup) and supplementary groups
 // A numeric UID that isn't in the user database is used as-is, but then the group must be set with WithGroup too
 // The current process must be allowed to switch user, for example by running as root or with the CAP_SETUID and CAP_SETGID capabilities
+// On Linux, it also needs the CAP_KILL capability to stop the process, which containers that drop all capabilities don't have even when running as root
 // Not supported on Windows
 func WithUser(user string) Option {
 	return func(o *options) {
