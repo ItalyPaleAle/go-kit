@@ -39,3 +39,22 @@ jobs:
       - name: Run tests
         run: |
           make test-race
+
+  test-windows:
+    name: Tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          # Later steps run third-party code and none of them needs the token
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: |
+          go test -tags unit ./...

@@ -7,6 +7,7 @@
 // Because of that, the process can't read from the controlling terminal.
 //
 // On Windows, processes can't be sent signals, so the process is killed right away when the service stops.
+// Any process it spawned is not killed, and keeps running.
 package process
 
 import (
